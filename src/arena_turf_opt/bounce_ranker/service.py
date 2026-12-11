@@ -58,12 +58,22 @@ class BounceRankerService:
         return self._buffer
 
     def reset_for_epoch(
-        self, new_spec: RuleEpochSpec, weights: Mapping[str, float] | None = None
+        self,
+        new_spec: RuleEpochSpec,
+        weights: Mapping[str, float] | None = None,
+        step_count: int = 0,
     ) -> None:
+        """Switch the locked accumulator to another rule generation.
+
+        The gradient buffer is always forcibly cleared so cross-generation
+        gradients can never bleed through.  When ``weights``/``step_count`` are
+        supplied (e.g. re-activating a previously evolved generation), its full
+        evolution progress is restored instead of restarting from zero.
+        """
         self._spec = new_spec
         src = new_spec.initial_weights if weights is None else weights
         self._weights = {fname: float(src[fname]) for fname in FEATURE_FIELDS}
-        self._step_count = 0
+        self._step_count = int(step_count)
         self._buffer = self._empty_buffer(new_spec.epoch_id)
 
     def load_weights(self, weights: Mapping[str, float], step_count: int | None = None) -> None:

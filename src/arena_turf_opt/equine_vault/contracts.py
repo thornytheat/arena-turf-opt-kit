@@ -14,6 +14,15 @@ class IdempotencyConflictError(ValueError):
     """Raised when a batch_id is reused with a different payload digest."""
 
 
+class EpochRegistrationConflictError(ValueError):
+    """Raised when an existing epoch_id is re-registered with a changed spec.
+
+    In-place parameter mutation of a published rule generation is forbidden:
+    callers must mint a new epoch_id so prior rankings stay isolated and the
+    old generation's evolution progress remains auditable.
+    """
+
+
 @dataclass(frozen=True)
 class BatchReceipt:
     """Idempotent persistence receipt for an ingested arena footing batch."""

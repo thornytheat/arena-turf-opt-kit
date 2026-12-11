@@ -15,6 +15,7 @@ from arena_turf_opt.paddock_feed.contracts import FEATURE_FIELDS
 from .contracts import (
     BatchReceipt,
     CheckpointSnapshot,
+    EpochRegistrationConflictError,
     IdempotencyConflictError,
     OptimisticLockError,
     RetractionResult,
@@ -133,30 +134,83 @@ class EquineVaultService:
         row = self._conn.execute("SELECT * FROM weight_checkpoints WHERE version=?", (cur.lastrowid,)).fetchone()
         return self._row_to_ckpt(row)
 
+    @staticmethod
+    def _specs_equal(existing: RuleEpochSpec, incoming: RuleEpochSpec) -> bool:
+        """Exact parameter comparison so an in-place param change can never masquerade as a no-op."""
+        if (
+            existing.epoch_id != incoming.epoch_id
+            or existing.l2_lambda != incoming.l2_lambda
+            or existing.learning_rate != incoming.learning_rate
+            or existing.clip_norm != incoming.clip_norm
+            or existing.season_profile != incoming.season_profile
+        ):
+            return False
+        return all(
+            float(existing.initial_weights.get(fname)) == float(incoming.initial_weights[fname])
+            for fname in FEATURE_FIELDS
+        )
+
     def register_rule_epoch(self, spec: RuleEpochSpec, activate: bool = True) -> CheckpointSnapshot:
+        """Register a rule generation, rejecting in-place mutation of an existing epoch.
+
+        Re-registering the same ``epoch_id`` with an identical spec is an idempotent
+        no-op (optionally re-activating it).  A changed spec under a reused id raises
+        :class:`EpochRegistrationConflictError` before any row is touched, leaving both
+        the prior generation and its checkpoints fully intact.
+        """
         now = time.time()
         with self._lock:
-            w_json = json.dumps({k: float(spec.initial_weights[k]) for k in FEATURE_FIELDS}, sort_keys=True)
-            self._conn.execute(
-                "INSERT INTO rule_epochs (epoch_id, initial_weights_json, l2_lambda, learning_rate, "
-                "clip_norm, season_profile, is_active, created_at) VALUES (?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(epoch_id) DO UPDATE SET initial_weights_json=excluded.initial_weights_json, "
-                "l2_lambda=excluded.l2_lambda, learning_rate=excluded.learning_rate, "
-                "clip_norm=excluded.clip_norm, season_profile=excluded.season_profile",
-                (spec.epoch_id, w_json, spec.l2_lambda, spec.learning_rate,
-                 spec.clip_norm, spec.season_profile, 1 if activate else 0, now),
-            )
-            if activate:
-                self._conn.execute("UPDATE rule_epochs SET is_active=CASE WHEN epoch_id=? THEN 1 ELSE 0 END", (spec.epoch_id,))
-            latest = self._latest_ckpt_unlocked(spec.epoch_id)
-            if latest is None:
-                prev = self._latest_ckpt_unlocked()
-                latest = self._insert_ckpt_unlocked(
-                    spec.epoch_id, spec.initial_weights, 0, (),
-                    prev.version if prev else None, f"init_epoch:{spec.epoch_id}", now,
-                )
-            self._conn.commit()
+            existing_row = self._conn.execute(
+                "SELECT * FROM rule_epochs WHERE epoch_id=?", (spec.epoch_id,)
+            ).fetchone()
+            if existing_row is not None:
+                existing_spec = self._row_to_spec(existing_row)
+                if not self._specs_equal(existing_spec, spec):
+                    raise EpochRegistrationConflictError(
+                        f"Rule epoch {spec.epoch_id!r} already exists with a different spec; "
+                        "in-place parameter mutation is forbidden, register a new epoch_id instead"
+                    )
+            try:
+                if existing_row is None:
+                    w_json = json.dumps(
+                        {k: float(spec.initial_weights[k]) for k in FEATURE_FIELDS}, sort_keys=True
+                    )
+                    self._conn.execute(
+                        "INSERT INTO rule_epochs (epoch_id, initial_weights_json, l2_lambda, learning_rate, "
+                        "clip_norm, season_profile, is_active, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                        (spec.epoch_id, w_json, spec.l2_lambda, spec.learning_rate,
+                         spec.clip_norm, spec.season_profile, 1 if activate else 0, now),
+                    )
+                elif activate:
+                    self._conn.execute(
+                        "UPDATE rule_epochs SET is_active=1 WHERE epoch_id=?", (spec.epoch_id,)
+                    )
+                if activate:
+                    self._conn.execute(
+                        "UPDATE rule_epochs SET is_active=CASE WHEN epoch_id=? THEN 1 ELSE 0 END",
+                        (spec.epoch_id,),
+                    )
+                latest = self._latest_ckpt_unlocked(spec.epoch_id)
+                if latest is None:
+                    prev = self._latest_ckpt_unlocked()
+                    latest = self._insert_ckpt_unlocked(
+                        spec.epoch_id, spec.initial_weights, 0, (),
+                        prev.version if prev else None, f"init_epoch:{spec.epoch_id}", now,
+                    )
+                self._conn.commit()
+            except Exception:
+                # A failed version switch must never leave a half-written generation behind.
+                self._conn.rollback()
+                raise
             return latest
+
+    def get_rule_epoch_spec(self, epoch_id: str) -> RuleEpochSpec | None:
+        """Return the frozen hyperparameter spec stored for a registered generation."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM rule_epochs WHERE epoch_id=?", (epoch_id,)
+            ).fetchone()
+            return self._row_to_spec(row) if row is not None else None
 
     def get_active_rule_epoch(self) -> RuleEpochSpec | None:
         with self._lock:

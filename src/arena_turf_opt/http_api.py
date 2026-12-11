@@ -9,8 +9,18 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .bounce_ranker import EpochMismatchError
-from .equine_vault import IdempotencyConflictError, OptimisticLockError
+from .equine_vault import (
+    EpochRegistrationConflictError,
+    IdempotencyConflictError,
+    OptimisticLockError,
+)
 from .pipeline import ArenaTurfPipeline
+from .starting_gate import (
+    AlignmentMismatchError,
+    StartingGateCapacityError,
+    StartingGateClosedError,
+    StartingGateError,
+)
 
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Service liveness and active epoch status"},
@@ -19,6 +29,10 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/arena/vault", "summary": "Inspect SQLite WAL checkpoints, epochs, and receipts"},
     {"method": "POST", "path": "/arena/shards/retract", "summary": "Retract a late arena shard and rebuild checkpoint"},
     {"method": "POST", "path": "/arena/rules", "summary": "Register or activate a footing ranking rule epoch"},
+    {"method": "POST", "path": "/arena/arrivals/ingest", "summary": "Stage a concurrent venue micro-batch behind the alignment gate"},
+    {"method": "POST", "path": "/arena/arrivals/flush", "summary": "Release aligned, wait-parked micro-batches into one ranking"},
+    {"method": "GET", "path": "/arena/arrivals/gate", "summary": "Inspect the current in-flight alignment gate state"},
+    {"method": "POST", "path": "/arena/rules/activate", "summary": "Re-activate a registered rule epoch preserving its evolved progress"},
 )
 
 
@@ -89,6 +103,10 @@ class ArenaTurfRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, pipe.vault.vault_state().to_dict())
             return
 
+        if path == "/arena/arrivals/gate":
+            self._send_json(HTTPStatus.OK, pipe.gate_snapshot())
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown GET route: {path}"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -152,9 +170,61 @@ class ArenaTurfRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, res)
                 return
 
+            if path == "/arena/rules/activate":
+                epoch_id = str(body.get("epoch_id", "")).strip()
+                if not epoch_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "epoch_id is required"})
+                    return
+                res = pipe.activate_rule_epoch(epoch_id=epoch_id)
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/arena/arrivals/ingest":
+                batch_id = str(body.get("batch_id", "")).strip()
+                records = body.get("records")
+                if not batch_id or not isinstance(records, list):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "batch_id (non-empty str) and records (list) are required"},
+                    )
+                    return
+                if body.get("window_start") is None or body.get("window_end") is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "window_start and window_end are required for alignment"},
+                    )
+                    return
+                expected = body.get("expected_shards")
+                res = pipe.stage_venue_micro_batch(
+                    batch_id=batch_id,
+                    records=records,
+                    rule_epoch=body.get("rule_epoch"),
+                    window_start=int(body["window_start"]),
+                    window_end=int(body["window_end"]),
+                    micro_batch_size=int(body.get("micro_batch_size", 4)),
+                    expected_shards=tuple(expected) if isinstance(expected, list) else None,
+                    policy=body.get("policy"),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/arena/arrivals/flush":
+                res = pipe.flush_alignment_gate()
+                self._send_json(HTTPStatus.OK, res)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST route: {path}"})
-        except (IdempotencyConflictError, OptimisticLockError, EpochMismatchError) as exc:
+        except (
+            IdempotencyConflictError,
+            OptimisticLockError,
+            EpochMismatchError,
+            EpochRegistrationConflictError,
+            AlignmentMismatchError,
+            StartingGateClosedError,
+        ) as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except (StartingGateCapacityError, StartingGateError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except (KeyError, ValueError, TypeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 

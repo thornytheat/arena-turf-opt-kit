@@ -3,6 +3,7 @@
 from .contracts import (
     BatchReceipt,
     CheckpointSnapshot,
+    EpochRegistrationConflictError,
     IdempotencyConflictError,
     OptimisticLockError,
     RetractionResult,
@@ -13,6 +14,7 @@ from .service import EquineVaultService
 __all__ = [
     "BatchReceipt",
     "CheckpointSnapshot",
+    "EpochRegistrationConflictError",
     "IdempotencyConflictError",
     "OptimisticLockError",
     "RetractionResult",

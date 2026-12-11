@@ -20,9 +20,12 @@ paddock_feed
    │        │         └──> felt_reducer
    │        │                  └──> bounce_ranker ──> equine_vault
    └────────┴──────────────────────────┴─────────────────────┴──> footing_probe
+
+starting_gate（在途对齐闸，仅依赖 paddock_feed 契约）
+   └──> 由顶层 pipeline 在临界区内编排，自身不触碰 ranker/vault
 ```
 
-顶层编排器 `pipeline.py` 串联上述子包，向上分别为命令行工具 `cli.py` 与标准库 HTTP 服务 `http_api.py` 提供统一执行入口。
+顶层编排器 `pipeline.py` 串联上述子包，向上分别为命令行工具 `cli.py` 与标准库 HTTP 服务 `http_api.py` 提供统一执行入口。`starting_gate` 是无持久化副作用的纯内存对齐板，通过管线门面接入，避免破坏既有 DAG。
 
 ## 3. 核心算法与持久化机制
 
@@ -43,6 +46,13 @@ paddock_feed
 
 ### 3.5 SQLite WAL 检查点、乐观锁与分片撤回
 `equine_vault` 启用 WAL 日志模式维护规则代次表、批次幂等回执表、权重检查点表与分片贡献明细表。更新权重检查点时校验 `expected_version`，发生并发写入冲突时拒绝覆写并抛出版本冲突异常。当某场馆分片事后触发撤回指令时，账本将该分片标记为已撤回，基于基线权重与剩余有效分片摘要重建一致检查点。
+
+### 3.6 并发临界区、拒收回滚与在途对齐闸
+多场馆并发上报由 `ArenaTurfPipeline` 内的单一可重入锁 `_state_lock` 串行化，精排器、账本与在途闸的所有写操作都在同一临界区内完成，消除线程交错造成的非确定性。每次可能写入榜单的批次先快照精排器状态（代次规格、权重、步进、缩放器代次），一旦在提交阶段抛出乐观锁、幂等或对齐冲突，立即按快照回滚内存状态，保证“撞版拒收且不污染后续榜单”。
+
+规则代次注册改为显式冲突检测而非 upsert 覆盖：复用 `epoch_id` 且规格不一致时抛出 `EpochRegistrationConflictError` 并回滚事务，原位改参被拒绝，旧榜与旧代次演进进度保持隔离；复激活旧代次走 `activate_rule_epoch`，从其最新检查点恢复权重与 `step_count`，同时强制清空梯度缓冲器。
+
+在途微批由 `starting_gate` 子包的 `StartingGateService` 管理。闸以 `AlignmentKey = (rule_epoch, window_start, window_end)` 为边界，入库前按半开养护窗逐条校验，未对齐观测在触碰任何榜单状态前抛出 `AlignmentMismatchError`。三种发布策略中，`publish` 立即出榜、`wait` 停驻至显式 `flush`、`auto` 由系统在期望分片全部到齐时一次性发布；记录按规范键、微批按接入序号确定性排序，并以 `max_staged_records` 约束在途内存，确保固定输入重排结果一致且内存边界不退化。
 
 ## 4. 二期演进路线
 

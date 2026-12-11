@@ -1,19 +1,38 @@
-"""End-to-end orchestration pipeline connecting all seven arena_turf_opt subpackages."""
+"""End-to-end orchestration pipeline connecting all arena_turf_opt subpackages."""
 
 from __future__ import annotations
 
 import json
 import math
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .bounce_ranker import BounceRankerService, EpochMismatchError, RuleEpochSpec
-from .equine_vault import EquineVaultService, IdempotencyConflictError, OptimisticLockError
+from .equine_vault import (
+    EpochRegistrationConflictError,
+    EquineVaultService,
+    IdempotencyConflictError,
+    OptimisticLockError,
+)
 from .felt_reducer import FeltReducerService
 from .footing_probe import FootingProbeService
 from .hoof_arbiter import ArenaSafetyBounds, HoofArbiterService
-from .paddock_feed import CuringWindow, PaddockFeedService, PaddockObservation, build_sample_paddock_records
+from .paddock_feed import (
+    FEATURE_FIELDS,
+    CuringWindow,
+    PaddockFeedService,
+    PaddockObservation,
+    build_sample_paddock_records,
+)
 from .sand_rescale import SandRescaleService, ScalerSpec
+from .starting_gate import (
+    POLICY_AUTO,
+    AlignmentMismatchError,
+    StartingGateClosedError,
+    StartingGateError,
+    StartingGateService,
+)
 
 _FALLBACK_MIXES_CFG: dict[str, Any] = {
     "default_epoch": "epoch-2026-q4-v1",
@@ -48,6 +67,9 @@ class ArenaTurfPipeline:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._mixes_cfg, self._bounds_cfg = load_default_configs()
+        # Serializes every state-mutating entry point so concurrent venue
+        # reporting requests can never interleave inside the ranker/vault.
+        self._state_lock = threading.RLock()
         self.feed = PaddockFeedService(default_batch_size=8)
         self.rescaler = SandRescaleService()
         self.bounds = ArenaSafetyBounds.from_config(self._bounds_cfg)
@@ -55,6 +77,8 @@ class ArenaTurfPipeline:
         self.reducer = FeltReducerService()
         self.probe = FootingProbeService()
         self.vault = EquineVaultService(db_path=db_path)
+        # In-flight alignment board; policy/expected shards are set per open gate.
+        self.gate = StartingGateService(policy=POLICY_AUTO)
 
         default_spec = RuleEpochSpec(
             epoch_id=str(self._mixes_cfg.get("default_epoch", "epoch-2026-q4-v1")),
@@ -80,7 +104,28 @@ class ArenaTurfPipeline:
             self.ranker.load_weights(ckpt.weights, step_count=ckpt.step_count)
 
     def close(self) -> None:
-        self.vault.close()
+        with self._state_lock:
+            self.vault.close()
+
+    def _snapshot_rankers_state(self) -> dict[str, Any]:
+        """Capture in-memory ranker state so a rejected request can roll it back."""
+        return {
+            "epoch_id": self.ranker.epoch_id,
+            "spec": self.ranker.spec,
+            "weights": self.ranker.weights,
+            "step_count": self.ranker.step_count,
+            "scaler_rule_epoch": self.scaler_spec.rule_epoch,
+        }
+
+    def _restore_rankers_state(self, snapshot: Mapping[str, Any]) -> None:
+        self.ranker.reset_for_epoch(
+            snapshot["spec"],
+            weights=snapshot["weights"],
+            step_count=int(snapshot["step_count"]),
+        )
+        self.scaler_spec = SandRescaleService.spec_from_config(
+            self._mixes_cfg, rule_epoch=snapshot["scaler_rule_epoch"]
+        )
 
     def register_rule_epoch(
         self, epoch_id: str, weights: Mapping[str, float], l2_lambda: float = 0.015,
@@ -88,19 +133,76 @@ class ArenaTurfPipeline:
         season_profile: str = "all_weather", activate: bool = True,
     ) -> dict[str, Any]:
         spec = RuleEpochSpec(epoch_id, weights, l2_lambda, learning_rate, clip_norm, season_profile)
-        ckpt = self.vault.register_rule_epoch(spec, activate=activate)
-        if activate:
-            self.scaler_spec = SandRescaleService.spec_from_config(self._mixes_cfg, rule_epoch=spec.epoch_id)
-            self.ranker.reset_for_epoch(spec, weights=ckpt.weights)
-        return {"epoch_id": spec.epoch_id, "activated": activate, "checkpoint": ckpt.to_dict()}
+        with self._state_lock:
+            state_snapshot = self._snapshot_rankers_state()
+            try:
+                ckpt = self.vault.register_rule_epoch(spec, activate=activate)
+                if activate:
+                    self.scaler_spec = SandRescaleService.spec_from_config(
+                        self._mixes_cfg, rule_epoch=spec.epoch_id
+                    )
+                    # Restore the generation's own evolved progress, never another epoch's.
+                    self.ranker.reset_for_epoch(
+                        spec, weights=ckpt.weights, step_count=ckpt.step_count
+                    )
+            except Exception:
+                # A failed version switch keeps the previous generation and its ranking live.
+                self._restore_rankers_state(state_snapshot)
+                raise
+            return {
+                "epoch_id": spec.epoch_id,
+                "activated": activate,
+                "checkpoint": ckpt.to_dict(),
+            }
+
+    def activate_rule_epoch(self, epoch_id: str) -> dict[str, Any]:
+        """Re-activate a previously registered generation, preserving its evolution progress.
+
+        The generation's latest checkpoint (weights and step count) and its frozen
+        hyperparameter spec are restored; the gradient buffer is forcibly reset so no
+        in-flight gradients from the previously active generation leak across.
+        """
+        with self._state_lock:
+            state_snapshot = self._snapshot_rankers_state()
+            try:
+                spec = self.vault.get_rule_epoch_spec(epoch_id)
+                if spec is None:
+                    raise EpochMismatchError(f"Cannot activate unknown rule epoch {epoch_id!r}")
+                ckpt = self.vault.register_rule_epoch(spec, activate=True)
+                self.scaler_spec = SandRescaleService.spec_from_config(
+                    self._mixes_cfg, rule_epoch=spec.epoch_id
+                )
+                self.ranker.reset_for_epoch(
+                    spec, weights=ckpt.weights, step_count=ckpt.step_count
+                )
+            except Exception:
+                self._restore_rankers_state(state_snapshot)
+                raise
+            return {
+                "epoch_id": epoch_id,
+                "activated": True,
+                "restored_step_count": ckpt.step_count,
+                "checkpoint": ckpt.to_dict(),
+            }
 
     def rank_and_commit_batch(
         self, batch_id: str, records: Sequence[PaddockObservation | Mapping[str, Any]],
         rule_epoch: str | None = None, window_start: int | None = None,
         window_end: int | None = None, micro_batch_size: int = 4,
     ) -> dict[str, Any]:
+        with self._state_lock:
+            return self._rank_and_commit_locked(
+                batch_id, records, rule_epoch, window_start, window_end, micro_batch_size
+            )
+
+    def _rank_and_commit_locked(
+        self, batch_id: str, records: Sequence[PaddockObservation | Mapping[str, Any]],
+        rule_epoch: str | None, window_start: int | None,
+        window_end: int | None, micro_batch_size: int,
+    ) -> dict[str, Any]:
         target_epoch = rule_epoch or self.ranker.epoch_id
         if target_epoch != self.ranker.epoch_id:
+            # Raised before any state mutation: a rejected request cannot pollute the board.
             raise EpochMismatchError(f"Batch {batch_id!r} targets {target_epoch!r} != {self.ranker.epoch_id!r}")
         coerced = self.feed.coerce_observations(records)
         payload_digest = EquineVaultService.compute_digest({
@@ -112,6 +214,23 @@ class ArenaTurfPipeline:
         if existing is not None:
             return dict(existing.response_payload, idempotent_replay=True)
 
+        state_snapshot = self._snapshot_rankers_state()
+        try:
+            response = self._execute_batch_locked(
+                batch_id, coerced, payload_digest, target_epoch,
+                window_start, window_end, micro_batch_size,
+            )
+        except Exception:
+            # Collision / optimistic-lock / alignment rejection: undo the in-memory
+            # gradient step so the next ranking is computed from the clean prior board.
+            self._restore_rankers_state(state_snapshot)
+            raise
+        return response
+
+    def _execute_batch_locked(
+        self, batch_id: str, coerced: Sequence[PaddockObservation], payload_digest: str,
+        target_epoch: str, window_start: int | None, window_end: int | None, micro_batch_size: int,
+    ) -> dict[str, Any]:
         window = CuringWindow(window_start, window_end) if (window_start is not None and window_end is not None) else None
         feed_rep = self.feed.ingest_batch(coerced, window=window, micro_batch_size=micro_batch_size, pad_to_multiple=True)
         all_samples, rescale_sum = self.rescaler.transform_batch(feed_rep.active_records, self.scaler_spec)
@@ -169,11 +288,127 @@ class ArenaTurfPipeline:
         return step_res.weights_after, step_res.step_index, feed_rep.shards_seen
 
     def retract_shard(self, shard_id: str, reason: str = "late_venue_retraction") -> dict[str, Any]:
-        res = self.vault.retract_shard(shard_id, reason=reason, replay_fn=self._replay_for_retraction)
-        ckpt = self.vault.get_latest_checkpoint(res.epoch_id)
-        if ckpt is not None and ckpt.epoch_id == self.ranker.epoch_id:
-            self.ranker.load_weights(ckpt.weights, step_count=ckpt.step_count)
+        with self._state_lock:
+            state_snapshot = self._snapshot_rankers_state()
+            try:
+                res = self.vault.retract_shard(shard_id, reason=reason, replay_fn=self._replay_for_retraction)
+                ckpt = self.vault.get_latest_checkpoint(res.epoch_id)
+                if ckpt is not None and ckpt.epoch_id == self.ranker.epoch_id:
+                    self.ranker.load_weights(ckpt.weights, step_count=ckpt.step_count)
+            except Exception:
+                self._restore_rankers_state(state_snapshot)
+                raise
         return res.to_dict()
+
+    # ------------------------------------------------------------------ in-flight gate
+    def stage_venue_micro_batch(
+        self, batch_id: str, records: Sequence[PaddockObservation | Mapping[str, Any]],
+        rule_epoch: str | None = None, window_start: int | None = None,
+        window_end: int | None = None, micro_batch_size: int = 4,
+        expected_shards: Sequence[str] | None = None, policy: str | None = None,
+    ) -> dict[str, Any]:
+        """Concurrent venue ingress behind an alignment boundary.
+
+        The starting gate validates alignment *before* any ranker state changes:
+        an unaligned observation is rejected and nothing is published.  When the
+        board decides to release (``publish`` immediately, or ``auto`` once every
+        expected shard has arrived), the aligned micro-batches are drained and
+        committed through the normal isolated batch path.
+        """
+        target_epoch = rule_epoch or self.ranker.epoch_id
+        if target_epoch != self.ranker.epoch_id:
+            raise EpochMismatchError(
+                f"Micro-batch {batch_id!r} targets {target_epoch!r} != {self.ranker.epoch_id!r}"
+            )
+        if window_start is None or window_end is None:
+            raise StartingGateError(
+                "In-flight micro-batches require explicit window_start/window_end alignment bounds"
+            )
+        coerced = self.feed.coerce_observations(records)
+        with self._state_lock:
+            if expected_shards is not None:
+                self.gate.configure(expected_shards=tuple(expected_shards))
+            if self.gate.alignment is None or not self.gate.is_open:
+                self.gate.open_gate(
+                    target_epoch, int(window_start), int(window_end),
+                    expected_shards=tuple(expected_shards) if expected_shards is not None else None,
+                    policy=policy,
+                )
+            decision = self.gate.stage(
+                batch_id=batch_id,
+                records=coerced,
+                rule_epoch=target_epoch,
+                window_start=int(window_start),
+                window_end=int(window_end),
+                micro_batch_size=micro_batch_size,
+                policy=policy,
+            )
+            payload: dict[str, Any] = {
+                "gate_decision": decision.to_dict(),
+                "gate_snapshot": self.gate.snapshot().to_dict(),
+                "published": False,
+            }
+            if not decision.released:
+                return payload
+            # Commit first while the aligned micro-batches stay parked; only clear
+            # them on success so a failed version switch never loses in-flight data.
+            ready = self.gate.peek_ready()
+            merged_records = [rec for item in ready for rec in item.records]
+            merged_batch_id = f"gate::{target_epoch}::{window_start}-{window_end}::{decision.batch_id}"
+            committed = self._rank_and_commit_locked(
+                merged_batch_id, merged_records, target_epoch,
+                int(window_start), int(window_end), micro_batch_size,
+            )
+            self.gate.drain_ready()
+            payload["published"] = True
+            payload["committed_batch_id"] = merged_batch_id
+            payload["release_batch_ids"] = list(decision.ready_batch_ids)
+            payload["commit_result"] = committed
+            payload["gate_snapshot"] = self.gate.snapshot().to_dict()
+            return payload
+
+    def flush_alignment_gate(self) -> dict[str, Any]:
+        """Force the wait-parked, aligned micro-batches out into a single ranking."""
+        with self._state_lock:
+            snap_before = self.gate.snapshot()
+            alignment = self.gate.alignment
+            if alignment is None or not self.gate.is_open:
+                raise StartingGateClosedError("No open alignment gate to flush")
+            missing = snap_before.missing_shards
+            if missing:
+                raise AlignmentMismatchError(
+                    f"Cannot flush incomplete alignment gate; missing shards {list(missing)}"
+                )
+            ready = self.gate.peek_ready()
+            if not ready:
+                return {
+                    "published": False,
+                    "gate_snapshot": snap_before.to_dict(),
+                    "reason": "empty_gate",
+                }
+            merged_records = [rec for item in ready for rec in item.records]
+            last_batch = ready[-1].batch_id
+            merged_batch_id = (
+                f"gate::{alignment.rule_epoch}::{alignment.window_start}-{alignment.window_end}::flush::{last_batch}"
+            )
+            committed = self._rank_and_commit_locked(
+                merged_batch_id, merged_records, alignment.rule_epoch,
+                alignment.window_start, alignment.window_end,
+                max(1, min((item.micro_batch_size for item in ready), default=4)),
+            )
+            # Commit succeeded: release and close the gate, dropping its parked copies.
+            self.gate.flush()
+            return {
+                "published": True,
+                "release_batch_ids": [item.batch_id for item in ready],
+                "committed_batch_id": merged_batch_id,
+                "commit_result": committed,
+                "gate_snapshot": self.gate.snapshot().to_dict(),
+            }
+
+    def gate_snapshot(self) -> dict[str, Any]:
+        with self._state_lock:
+            return self.gate.snapshot().to_dict()
 
     def run_demo(self) -> dict[str, Any]:
         records = build_sample_paddock_records(count=24, include_csi5=True)
@@ -246,4 +481,71 @@ class ArenaTurfPipeline:
             and retract_res["new_version"] > retract_res["previous_version"],
             "new_version": retract_res["new_version"],
         }
+
+        # In-flight alignment: unaligned observations are rejected and wait/auto
+        # policies never publish a partially aligned board.
+        gate_pipe = ArenaTurfPipeline(":memory:")
+        gate_records = build_sample_paddock_records(16)
+        gate_buckets: dict[str, list[PaddockObservation]] = {}
+        for rec in gate_records:
+            gate_buckets.setdefault(rec.shard_id, []).append(rec)
+        gate_shards = sorted(gate_buckets)
+        unaligned_blocked = False
+        stray = PaddockObservation(
+            "stray-gate", "arena-stray", "shard-stray", "mix-stray", 1_700_003_600,
+            sample_weight=1.0,
+        )
+        try:
+            gate_pipe.stage_venue_micro_batch(
+                "stray", [stray], window_start=1_700_000_000, window_end=1_700_003_600, policy="publish"
+            )
+        except StartingGateError:
+            unaligned_blocked = True
+        auto_decisions = [
+            gate_pipe.stage_venue_micro_batch(
+                f"gate-{sid}", gate_buckets[sid], window_start=1_700_000_000, window_end=1_700_003_600,
+                expected_shards=gate_shards, policy="auto",
+            )
+            for sid in gate_shards
+        ]
+        published_once = (
+            sum(1 for decision in auto_decisions if decision["published"]) == 1
+            and auto_decisions[-1]["published"]
+        )
+        gate_pipe.close()
+        checks["inflight_alignment_gate"] = {
+            "passed": unaligned_blocked and published_once,
+            "unaligned_blocked": unaligned_blocked,
+            "published_once": published_once,
+        }
+
+        # In-place parameter mutation is refused; re-activating the old generation
+        # restores its evolved weights and step count.
+        gen_pipe = ArenaTurfPipeline(":memory:")
+        gen_pipe.rank_and_commit_batch("gen-v1", build_sample_paddock_records(8))
+        active_epoch = gen_pipe.ranker.epoch_id
+        evolved = dict(gen_pipe.ranker.weights)
+        evolved_step = gen_pipe.ranker.step_count
+        mutation_blocked = False
+        changed = dict(evolved)
+        changed["rebound_kn"] += 0.1
+        try:
+            gen_pipe.register_rule_epoch(active_epoch, changed, activate=True)
+        except EpochRegistrationConflictError:
+            mutation_blocked = True
+        gen_pipe.register_rule_epoch(
+            "epoch-fault-v2", {fname: 0.33 for fname in FEATURE_FIELDS}, activate=True
+        )
+        reactivated = gen_pipe.activate_rule_epoch(active_epoch)
+        progress_restored = (
+            gen_pipe.ranker.weights == evolved
+            and reactivated["restored_step_count"] == evolved_step
+        )
+        gen_pipe.close()
+        checks["generation_isolation_and_reactivation"] = {
+            "passed": mutation_blocked and progress_restored,
+            "mutation_blocked": mutation_blocked,
+            "progress_restored": progress_restored,
+        }
+
         return {"all_passed": all(item["passed"] for item in checks.values()), "scenarios": checks}
